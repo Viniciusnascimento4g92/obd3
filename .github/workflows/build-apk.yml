@@ -112,6 +112,11 @@ jobs:
            */
           class KLineSession(private val port: UsbSerialPort) {
 
+              companion object {
+                  /** Combinação DTR/RTS que fez o cabo ecoar no teste (null = padrão do driver). */
+                  @Volatile var lines: Pair<Boolean, Boolean>? = null
+              }
+
               var log: (String) -> Unit = {}
               private var fastMode = false
               private var framesLogged = 0
@@ -156,6 +161,56 @@ jobs:
                   return intArrayOf(resp[4], resp[5])
               }
 
+              // ---------- diagnóstico ----------
+
+              /** Verifica se o cabo ecoa o que enviamos (prova que a linha K tem energia) e escuta a linha. */
+              fun cableTest() {
+                  lines = null
+                  prepare()
+                  var firstOk: Pair<Boolean, Boolean>? = null
+                  for (dtr in listOf(false, true)) {
+                      for (rts in listOf(false, true)) {
+                          setLines(dtr, rts)
+                          Thread.sleep(60)
+                          flush()
+                          port.write(byteArrayOf(0x55), 100)
+                          val e = readByte(250)
+                          log("DTR=${if (dtr) 1 else 0} RTS=${if (rts) 1 else 0}: " +
+                              (if (e != null) "eco %02X".format(e) else "sem eco"))
+                          if (e != null && firstOk == null) firstOk = Pair(dtr, rts)
+                      }
+                  }
+                  if (firstOk != null) {
+                      lines = firstOk
+                      setLines(firstOk.first, firstOk.second)
+                      log("Cabo OK. Usando DTR=${if (firstOk.first) 1 else 0} RTS=${if (firstOk.second) 1 else 0}")
+                  } else {
+                      log("NENHUM eco: cabo sem energia ou K-line desligada (confira OBD pino 7, 16 e 4/5)")
+                  }
+                  log("Escutando a linha K por 3 s...")
+                  flush()
+                  val seen = ArrayList<Int>()
+                  val end = System.currentTimeMillis() + 3000
+                  while (System.currentTimeMillis() < end) { readByte(100)?.let { seen.add(it) } }
+                  log(if (seen.isEmpty()) "linha K silenciosa" else "RX: " + seen.take(40).joinToString(" ") { "%02X".format(it) })
+              }
+
+              /** Tenta o 5-baud init em vários endereços e mostra qualquer byte recebido. */
+              fun scan() {
+                  prepare()
+                  for (addr in intArrayOf(0x33, 0x11, 0x10, 0x01, 0x12, 0x15)) {
+                      log("Endereço %02X...".format(addr))
+                      sendFiveBaud(addr)
+                      flush()
+                      val got = ArrayList<Int>()
+                      val end = System.currentTimeMillis() + 800
+                      while (System.currentTimeMillis() < end) { readByte(100)?.let { got.add(it) } }
+                      log(if (got.isEmpty()) "  nada" else "  RX: " + got.take(20).joinToString(" ") { "%02X".format(it) })
+                      Thread.sleep(1500)
+                  }
+                  log("Scan terminou")
+              }
+
               // ---------- leitura de PIDs ----------
 
               /** Modo 01. Retorna os bytes de dados (A, B, ...) ou null. */
@@ -187,7 +242,12 @@ jobs:
                       // FT232R: reduz o latency timer de 16 ms para 1 ms (via reflexão, não quebra se não existir)
                       port.javaClass.getMethod("setLatencyTimer", Int::class.javaPrimitiveType).invoke(port, 1)
                   } catch (_: Exception) {}
+                  lines?.let { setLines(it.first, it.second) }
                   framesLogged = 0
+              }
+
+              private fun setLines(dtr: Boolean, rts: Boolean) {
+                  try { port.setDTR(dtr); port.setRTS(rts) } catch (_: Exception) {}
               }
 
               private fun sendFiveBaud(addr: Int) {
@@ -280,6 +340,7 @@ jobs:
           import android.hardware.usb.UsbManager
           import android.os.Build
           import android.os.Bundle
+          import android.view.View
           import android.view.WindowManager
           import android.widget.Button
           import android.widget.LinearLayout
@@ -292,19 +353,34 @@ jobs:
 
           class MainActivity : AppCompatActivity() {
 
+              private enum class Mode { BAUD5, FAST, CABLE, SCAN }
+
               private val actionPerm = "com.example.kkl.USB_PERMISSION"
               private lateinit var usb: UsbManager
               private lateinit var status: TextView
               private lateinit var logView: TextView
               @Volatile private var running = false
               private var worker: Thread? = null
-              private var pendingFast = false
+              private var pendingMode = Mode.BAUD5
 
               private val permReceiver = object : BroadcastReceiver() {
                   override fun onReceive(c: Context, i: Intent) {
                       val drv = findDriver() ?: return
-                      if (usb.hasPermission(drv.device)) start(drv, pendingFast) else log("Permissão USB negada")
+                      if (usb.hasPermission(drv.device)) start(drv, pendingMode) else log("Permissão USB negada")
                   }
+              }
+
+              private fun button(label: String, action: () -> Unit) = Button(this).apply {
+                  text = label
+                  textSize = 12f
+                  isAllCaps = false
+                  layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  setOnClickListener { action() }
+              }
+
+              private fun row(vararg views: View) = LinearLayout(this).apply {
+                  orientation = LinearLayout.HORIZONTAL
+                  views.forEach { addView(it) }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -312,32 +388,35 @@ jobs:
                   window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                   usb = getSystemService(Context.USB_SERVICE) as UsbManager
 
-                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
-                  val btn5 = Button(this).apply { text = "Conectar (5-baud, ISO 9141)" }
-                  val btnFast = Button(this).apply { text = "Conectar (fast init, KWP2000)" }
-                  val btnStop = Button(this).apply { text = "Parar" }
-                  status = TextView(this).apply { textSize = 22f; text = "---" }
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 16) }
+                  status = TextView(this).apply { textSize = 20f; text = "---" }
                   logView = TextView(this).apply { textSize = 12f; setTextIsSelectable(true) }
-                  root.addView(btn5); root.addView(btnFast); root.addView(btnStop); root.addView(status)
+
+                  root.addView(row(
+                      button("1) Teste do cabo") { connect(Mode.CABLE) },
+                      button("2) Escanear endereços") { connect(Mode.SCAN) }
+                  ))
+                  root.addView(row(
+                      button("Conectar 5-baud") { connect(Mode.BAUD5) },
+                      button("Conectar fast init") { connect(Mode.FAST) },
+                      button("Parar") { running = false; log("Parado") }
+                  ))
+                  root.addView(status)
                   root.addView(ScrollView(this).apply { addView(logView) })
                   setContentView(root)
 
                   val f = IntentFilter(actionPerm)
                   if (Build.VERSION.SDK_INT >= 33) registerReceiver(permReceiver, f, Context.RECEIVER_NOT_EXPORTED)
                   else registerReceiver(permReceiver, f)
-
-                  btn5.setOnClickListener { connect(false) }
-                  btnFast.setOnClickListener { connect(true) }
-                  btnStop.setOnClickListener { running = false; log("Parado") }
               }
 
-              private fun connect(fast: Boolean) {
+              private fun connect(mode: Mode) {
                   running = false
                   worker?.join(1500)
-                  pendingFast = fast
+                  pendingMode = mode
                   val drv = findDriver() ?: return log("Cabo USB não encontrado (precisa de cabo OTG)")
                   if (usb.hasPermission(drv.device)) {
-                      start(drv, fast)
+                      start(drv, mode)
                   } else {
                       val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
                       val pi = PendingIntent.getBroadcast(this, 0, Intent(actionPerm).setPackage(packageName), flags)
@@ -348,7 +427,7 @@ jobs:
               private fun findDriver(): UsbSerialDriver? =
                   UsbSerialProber.getDefaultProber().findAllDrivers(usb).firstOrNull()
 
-              private fun start(drv: UsbSerialDriver, fast: Boolean) {
+              private fun start(drv: UsbSerialDriver, mode: Mode) {
                   running = true
                   worker = Thread {
                       var port: UsbSerialPort? = null
@@ -357,8 +436,11 @@ jobs:
                           port = drv.ports[0].also { it.open(conn) }
                           val s = KLineSession(port).also { it.log = { m -> log(m) } }
 
-                          log(if (fast) "Fast init (KWP2000)..." else "5-baud init (≈2 s)...")
-                          val kw: IntArray? = if (fast) s.initFast() else s.init5Baud()
+                          if (mode == Mode.CABLE) { s.cableTest(); return@Thread }
+                          if (mode == Mode.SCAN) { s.scan(); return@Thread }
+
+                          log(if (mode == Mode.FAST) "Fast init (KWP2000)..." else "5-baud init (≈2 s)...")
+                          val kw: IntArray? = if (mode == Mode.FAST) s.initFast() else s.init5Baud()
                           if (kw == null) return@Thread log("ECU não respondeu ao init")
                           log("Conectado. KB1=%02X KB2=%02X".format(kw[0], kw[1]))
 
