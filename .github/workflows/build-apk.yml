@@ -123,7 +123,7 @@ jobs:
                   fastMode = false
                   sendFiveBaud(ecuAddr)
                   // Durante o break o cabo ecoa lixo (00 00 ...) no RX: descarta antes do sync.
-                  port.purgeHwBuffers(true, true)
+                  flush()
 
                   val sync = readByte(500) ?: run { log("sem sync (0x55)"); return null }
                   log("sync = %02X".format(sync))
@@ -142,10 +142,10 @@ jobs:
               fun initFast(): IntArray? {
                   prepare()
                   fastMode = true
-                  port.purgeHwBuffers(true, true)
+                  flush()
                   port.setBreak(true);  sleepNs(25_000_000L)   // TiniL = 25 ms
                   port.setBreak(false); sleepNs(25_000_000L)   // TWuP  = 25 ms
-                  port.purgeHwBuffers(true, true)
+                  flush()
 
                   // StartCommunication: C1 33 F1 81 + checksum
                   writeWithEcho(withChecksum(byteArrayOf(0xC1.toByte(), 0x33, 0xF1.toByte(), 0x81.toByte())))
@@ -211,19 +211,31 @@ jobs:
                   while (System.nanoTime() < target) { /* espera ativa curta */ }
               }
 
+              // O driver exige buffer >= tamanho do pacote USB (64 bytes no FT232R),
+              // então lemos em bloco e entregamos byte a byte por uma fila.
+              private val buf = ByteArray(256)
+              private val rx = java.util.ArrayDeque<Int>()
+
+              private fun flush() {
+                  port.purgeHwBuffers(true, true)
+                  rx.clear()
+              }
+
               private fun readByte(timeoutMs: Int): Int? {
-                  val b = ByteArray(1)
                   val end = System.currentTimeMillis() + timeoutMs
                   while (true) {
+                      val queued = rx.pollFirst()
+                      if (queued != null) return queued
                       val left = (end - System.currentTimeMillis()).toInt()
                       if (left <= 0) return null
-                      if (port.read(b, left) > 0) return b[0].toInt() and 0xFF
+                      val n = port.read(buf, left)
+                      for (i in 0 until n) rx.addLast(buf[i].toInt() and 0xFF)
                   }
               }
 
               /** Escreve byte a byte (~5 ms entre eles) e consome o eco do cabo. */
               private fun writeWithEcho(data: ByteArray) {
-                  port.purgeHwBuffers(true, true)
+                  flush()
                   for (x in data) {
                       port.write(byteArrayOf(x), 100)
                       readByte(50)
