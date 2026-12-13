@@ -4,28 +4,28 @@ plugins {
 }
 
 android {
-    namespace = "com.astraobd"
+    namespace = "com.example.kkl"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.astraobd"
-        minSdk = 21
+        applicationId = "com.example.kkl"
+        minSdk = 24
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
     }
 
+    buildTypes {
+        release { isMinifyEnabled = false }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
+    kotlinOptions { jvmTarget = "17" }
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.github.mik3y:usb-serial-for-android:3.7.3")
+    implementation("com.github.mik3y:usb-serial-for-android:3.8.1")
 }
