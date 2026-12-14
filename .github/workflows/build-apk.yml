@@ -149,15 +149,44 @@ jobs:
 
               /** KWP2000 fast init (ISO 14230) com endereçamento físico. Retorna [KB1, KB2] ou null. */
               fun initFast(): IntArray? {
+                  for (attempt in 1..2) {
+                      if (attempt == 2) {
+                          // Se a ECU ainda estiver numa sessão anterior (P3 = 5 s), ela ignora um novo pulso.
+                          log("Aguardando a ECU encerrar a sessão anterior (6 s)...")
+                          Thread.sleep(6000)
+                      }
+                      val r = tryFastInit()
+                      if (r != null) return r
+                  }
+                  return null
+              }
+
+              private fun tryFastInit(): IntArray? {
                   prepare()
                   fastMode = true
                   flush()
-                  port.setBreak(true);  sleepNs(25_000_000L)   // TiniL = 25 ms
-                  port.setBreak(false); sleepNs(25_000_000L)   // TWuP  = 25 ms
+                  Thread.sleep(600)                       // linha K em repouso (alta) antes do pulso
+                  val frame = kwpFrame(intArrayOf(0x81))  // 81 11 F1 81 04, igual ao scanner
                   flush()
 
-                  // StartCommunication igual ao do scanner: 81 11 F1 81 04
-                  writeWithEcho(kwpFrame(intArrayOf(0x81)))
+                  // Padrão de wake-up da ISO 14230: 25 ms baixo + 25 ms alto, 1º byte aos 50 ms.
+                  // Tudo agendado em tempo absoluto, sem limpezas de buffer no meio.
+                  val t0 = System.nanoTime()
+                  port.setBreak(true)
+                  sleepNs(t0 + 25_000_000L, true)
+                  port.setBreak(false)
+                  sleepNs(t0 + 32_000_000L, true)
+                  flush()                                  // descarta o 00 de eco do break (ainda dentro da espera)
+                  sleepNs(t0 + 50_000_000L, true)
+                  port.write(byteArrayOf(frame[0]), 100)
+                  log("TWuP real = %d us".format((System.nanoTime() - t0) / 1000))
+                  readByte(50)                             // eco do 1º byte
+                  for (i in 1 until frame.size) {
+                      Thread.sleep(5)
+                      port.write(byteArrayOf(frame[i]), 100)
+                      readByte(50)
+                  }
+
                   val resp = readFrame(400) ?: run { log("sem resposta ao StartCommunication"); return null }
                   log("RX " + hex(resp))
                   // esperado: 83 F1 11 C1 KB1 KB2 CS
