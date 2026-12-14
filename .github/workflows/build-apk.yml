@@ -119,6 +119,9 @@ jobs:
 
               var log: (String) -> Unit = {}
               private var fastMode = false
+
+              /** Endereço físico da ECU (capturado do scanner real: 0x11). */
+              var ecu = 0x11
               private var framesLogged = 0
 
               // ---------- inicialização ----------
@@ -144,6 +147,7 @@ jobs:
                   return if (inv == (ecuAddr.inv() and 0xFF)) intArrayOf(kb1, kb2) else null
               }
 
+              /** KWP2000 fast init (ISO 14230) com endereçamento físico. Retorna [KB1, KB2] ou null. */
               fun initFast(): IntArray? {
                   prepare()
                   fastMode = true
@@ -152,14 +156,62 @@ jobs:
                   port.setBreak(false); sleepNs(25_000_000L)   // TWuP  = 25 ms
                   flush()
 
-                  // StartCommunication: C1 33 F1 81 + checksum
-                  writeWithEcho(withChecksum(byteArrayOf(0xC1.toByte(), 0x33, 0xF1.toByte(), 0x81.toByte())))
+                  // StartCommunication igual ao do scanner: 81 11 F1 81 04
+                  writeWithEcho(kwpFrame(intArrayOf(0x81)))
                   val resp = readFrame(400) ?: run { log("sem resposta ao StartCommunication"); return null }
-                  log("RX " + resp.joinToString(" ") { "%02X".format(it) })
-                  // esperado: 83 F1 ECU C1 KB1 KB2 CS
-                  if (resp.size < 6 || resp[3] != 0xC1) return null
-                  return intArrayOf(resp[4], resp[5])
+                  log("RX " + hex(resp))
+                  // esperado: 83 F1 11 C1 KB1 KB2 CS
+                  val d = parseKwp(resp) ?: run { log("frame inválido"); return null }
+                  if (d.isEmpty() || d[0] != 0xC1) { log("resposta inesperada"); return null }
+                  return intArrayOf(d.getOrElse(1) { 0 }, d.getOrElse(2) { 0 })
               }
+
+              /** Envia um serviço KWP2000 (ex.: 0x1A 0x80) e devolve os bytes de dados da resposta. */
+              fun request(vararg d: Int): IntArray? {
+                  writeWithEcho(kwpFrame(d))
+                  var resp = readFrame(300) ?: return null
+                  var p = parseKwp(resp)
+                  var tries = 0
+                  // 7F <serviço> 78 = "resposta pendente": espera de novo
+                  while (p != null && p.size >= 3 && p[0] == 0x7F && p[2] == 0x78 && tries < 10) {
+                      resp = readFrame(1500) ?: return null
+                      p = parseKwp(resp)
+                      tries++
+                  }
+                  return p
+              }
+
+              /** Só serviços de leitura: identificação da ECU (1A) e blocos de dados (21). */
+              fun explore() {
+                  val reqs = ArrayList<IntArray>()
+                  for (o in intArrayOf(0x80, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x90, 0x91, 0x92, 0x9B))
+                      reqs.add(intArrayOf(0x1A, o))
+                  for (i in 0x01..0x20) reqs.add(intArrayOf(0x21, i))
+                  for (r in reqs) {
+                      val ans = request(*r)
+                      log(hex(r) + " -> " + (if (ans == null) "sem resposta" else hex(ans)))
+                      Thread.sleep(80)
+                  }
+              }
+
+              private fun kwpFrame(data: IntArray): ByteArray {
+                  val head = byteArrayOf((0x80 or data.size).toByte(), ecu.toByte(), 0xF1.toByte())
+                  val body = ByteArray(data.size) { data[it].toByte() }
+                  return withChecksum(head + body)
+              }
+
+              /** Extrai os bytes de dados de um frame KWP (sem cabeçalho e sem checksum). */
+              private fun parseKwp(f: IntArray): IntArray? {
+                  if (f.size < 4) return null
+                  var len = f[0] and 0x3F
+                  var start = 3
+                  if (len == 0) { len = f[3]; start = 4 }
+                  val end = start + len
+                  if (f.size < end) return null
+                  return f.copyOfRange(start, end)
+              }
+
+              private fun hex(a: IntArray) = a.joinToString(" ") { "%02X".format(it) }
 
               // ---------- diagnóstico ----------
 
@@ -353,7 +405,7 @@ jobs:
 
           class MainActivity : AppCompatActivity() {
 
-              private enum class Mode { BAUD5, FAST, CABLE, SCAN }
+              private enum class Mode { BAUD5, FAST, EXPLORE, CABLE, SCAN }
 
               private val actionPerm = "com.example.kkl.USB_PERMISSION"
               private lateinit var usb: UsbManager
@@ -397,9 +449,12 @@ jobs:
                       button("2) Escanear endereços") { connect(Mode.SCAN) }
                   ))
                   root.addView(row(
-                      button("Conectar 5-baud") { connect(Mode.BAUD5) },
-                      button("Conectar fast init") { connect(Mode.FAST) },
+                      button("Explorar ECU (KWP 0x11)") { connect(Mode.EXPLORE) },
                       button("Parar") { running = false; log("Parado") }
+                  ))
+                  root.addView(row(
+                      button("Conectar 5-baud") { connect(Mode.BAUD5) },
+                      button("Conectar fast init") { connect(Mode.FAST) }
                   ))
                   root.addView(status)
                   root.addView(ScrollView(this).apply { addView(logView) })
@@ -438,6 +493,14 @@ jobs:
 
                           if (mode == Mode.CABLE) { s.cableTest(); return@Thread }
                           if (mode == Mode.SCAN) { s.scan(); return@Thread }
+                          if (mode == Mode.EXPLORE) {
+                              log("Fast init para a ECU 0x11...")
+                              val k = s.initFast() ?: return@Thread log("ECU não respondeu ao init")
+                              log("Conectado. KB1=%02X KB2=%02X".format(k[0], k[1]))
+                              s.explore()
+                              log("Explorar terminou")
+                              return@Thread
+                          }
 
                           log(if (mode == Mode.FAST) "Fast init (KWP2000)..." else "5-baud init (≈2 s)...")
                           val kw: IntArray? = if (mode == Mode.FAST) s.initFast() else s.init5Baud()
